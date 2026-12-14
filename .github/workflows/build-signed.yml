@@ -1,0 +1,130 @@
+# Builds LocalDevVPN and signs it with YOUR Apple developer certificate + provisioning profiles.
+# Put this file in your fork at: .github/workflows/build-signed.yml
+# Run it from the Actions tab -> "Build signed IPA" -> Run workflow.
+#
+# Repository secrets needed (Settings -> Secrets and variables -> Actions):
+#   CERT_P12_BASE64       base64 of your .p12 (certificate + private key)
+#   CERT_PASSWORD         password of the .p12
+#   APP_PROFILE_BASE64    base64 of the profile for  <ORG_IDENTIFIER>.LocalDevVPN
+#   TUNNEL_PROFILE_BASE64 base64 of the profile for  <ORG_IDENTIFIER>.LocalDevVPN.TunnelProv
+#   TEAM_ID               your 10-character Team ID
+#   ORG_IDENTIFIER        bundle ID prefix, e.g. com.ats
+
+name: Build signed IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select latest Xcode
+        run: sudo xcode-select -switch /Applications/Xcode.app
+
+      - name: Import signing certificate
+        env:
+          CERT_P12_BASE64: ${{ secrets.CERT_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KC="$RUNNER_TEMP/signing.keychain-db"
+          KC_PW="$(uuidgen)"
+          echo "$CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KC_PW" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KC_PW" "$KC"
+          security import "$RUNNER_TEMP/cert.p12" -P "$CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PW" "$KC" > /dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          IDENTITY="$(security find-identity -v -p codesigning "$KC" | awk 'NR==1{print $2}')"
+          if [ -z "$IDENTITY" ]; then
+            echo "::error::No code-signing identity found in the .p12. Check CERT_P12_BASE64 / CERT_PASSWORD (export the .p12 with -legacy if made by OpenSSL 3)."
+            exit 1
+          fi
+          echo "IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+
+      - name: Build unsigned archive with your bundle IDs
+        env:
+          TEAM_ID: ${{ secrets.TEAM_ID }}
+          ORG_IDENTIFIER: ${{ secrets.ORG_IDENTIFIER }}
+        run: |
+          set -euo pipefail
+          xcodebuild archive \
+            -project LocalDevVPN.xcodeproj \
+            -scheme LocalDevVPN \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/LocalDevVPN.xcarchive \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            ORG_IDENTIFIER="$ORG_IDENTIFIER" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Sign app and tunnel extension
+        env:
+          APP_PROFILE_BASE64: ${{ secrets.APP_PROFILE_BASE64 }}
+          TUNNEL_PROFILE_BASE64: ${{ secrets.TUNNEL_PROFILE_BASE64 }}
+        run: |
+          set -euo pipefail
+          rm -rf Payload && mkdir Payload
+          cp -R build/LocalDevVPN.xcarchive/Products/Applications/LocalDevVPN.app Payload/
+          APP="Payload/LocalDevVPN.app"
+          APPEX="$APP/PlugIns/TunnelProv.appex"
+          [ -d "$APPEX" ] || { echo "::error::TunnelProv.appex not found"; exit 1; }
+
+          echo "$APP_PROFILE_BASE64"    | base64 --decode > "$RUNNER_TEMP/app.mobileprovision"
+          echo "$TUNNEL_PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/tunnel.mobileprovision"
+
+          # Build entitlements = profile entitlements, with the exact Network Extension
+          # values the project declares (packet-tunnel-provider only).
+          make_ents () {
+            local profile="$1" repo_ents="$2" out="$3" bundle="$4"
+            security cms -D -i "$profile" > "$RUNNER_TEMP/p.plist"
+            local appid
+            appid="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$RUNNER_TEMP/p.plist")"
+            case "$appid" in
+              *."$bundle") ;;
+              *) echo "::error::Profile is for '$appid' but the bundle ID is '$bundle'"; exit 1 ;;
+            esac
+            /usr/libexec/PlistBuddy -x -c 'Print :Entitlements' "$RUNNER_TEMP/p.plist" > "$out"
+            /usr/libexec/PlistBuddy -c 'Delete :com.apple.developer.networking.networkextension' "$out" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Merge $repo_ents" "$out"
+          }
+
+          APP_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")"
+          TUN_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APPEX/Info.plist")"
+          echo "App bundle ID:    $APP_ID"
+          echo "Tunnel bundle ID: $TUN_ID"
+
+          make_ents "$RUNNER_TEMP/tunnel.mobileprovision" "$GITHUB_WORKSPACE/TunnelProv/TunnelProv.entitlements"    "$RUNNER_TEMP/tunnel.ents" "$TUN_ID"
+          make_ents "$RUNNER_TEMP/app.mobileprovision"    "$GITHUB_WORKSPACE/LocalDevVPN/LocalDevVPN.entitlements" "$RUNNER_TEMP/app.ents"    "$APP_ID"
+
+          cp "$RUNNER_TEMP/tunnel.mobileprovision" "$APPEX/embedded.mobileprovision"
+          cp "$RUNNER_TEMP/app.mobileprovision"    "$APP/embedded.mobileprovision"
+
+          # Sign inside-out: embedded frameworks, the extension, then the app.
+          if [ -d "$APP/Frameworks" ]; then
+            find "$APP/Frameworks" -maxdepth 1 \( -name '*.framework' -o -name '*.dylib' \) \
+              -exec codesign -f -s "$IDENTITY" {} \;
+          fi
+          codesign -f -s "$IDENTITY" --entitlements "$RUNNER_TEMP/tunnel.ents" --generate-entitlement-der "$APPEX"
+          codesign -f -s "$IDENTITY" --entitlements "$RUNNER_TEMP/app.ents"    --generate-entitlement-der "$APP"
+          codesign --verify --deep --strict "$APP"
+          codesign -d --entitlements - "$APP"
+
+      - name: Create IPA
+        run: zip -qry LocalDevVPN-signed.ipa Payload
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocalDevVPN-signed
+          path: LocalDevVPN-signed.ipa
+
+      - name: Clean up keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
