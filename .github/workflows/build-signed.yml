@@ -76,8 +76,23 @@ jobs:
           APPEX="$APP/PlugIns/TunnelProv.appex"
           [ -d "$APPEX" ] || { echo "::error::TunnelProv.appex not found"; exit 1; }
 
-          echo "$APP_PROFILE_BASE64"    | base64 --decode > "$RUNNER_TEMP/app.mobileprovision"
-          echo "$TUNNEL_PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/tunnel.mobileprovision"
+          # Decode each profile (ignoring stray spaces/line breaks) and check it is a real profile.
+          decode_profile () {
+            local secret_name="$1" value="$2" out="$3"
+            if [ -z "$value" ]; then
+              echo "::error::Secret $secret_name is empty or missing."; exit 1
+            fi
+            if ! printf '%s' "$value" | tr -d ' \r\n\t' | base64 --decode > "$out" 2>/dev/null; then
+              echo "::error::Secret $secret_name is not valid base64."; exit 1
+            fi
+            if ! security cms -D -i "$out" > "$out.plist" 2>/dev/null; then
+              echo "::error::Secret $secret_name decodes to $(wc -c < "$out" | tr -d ' ') bytes but is NOT a provisioning profile. Re-copy the base64 of the .mobileprovision file."
+              exit 1
+            fi
+            echo "$secret_name OK: profile '$(/usr/libexec/PlistBuddy -c 'Print :Name' "$out.plist")' for $(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$out.plist")"
+          }
+          decode_profile APP_PROFILE_BASE64    "$APP_PROFILE_BASE64"    "$RUNNER_TEMP/app.mobileprovision"
+          decode_profile TUNNEL_PROFILE_BASE64 "$TUNNEL_PROFILE_BASE64" "$RUNNER_TEMP/tunnel.mobileprovision"
 
           # Build entitlements = profile entitlements, with the exact Network Extension
           # values the project declares (packet-tunnel-provider only).
